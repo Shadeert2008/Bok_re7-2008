@@ -305,8 +305,14 @@ def normalize_moka_result(account_number, d):
     }
 
 def auto_cache_account(account, result):
-    """كتابة نتيجة mokaapp في المشروع الحالي"""
+    """حفظ نتيجة البحث في قاعدة المشروع الحالي عند غياب الحساب فقط."""
     try:
+        existing_user = firebase_get(f"users/{account}")
+        existing_bankak = firebase_get(f"bankak/{account}")
+        if existing_user or existing_bankak:
+            print(f"[auto_cache] {account} already exists; skipped to preserve existing data")
+            return False
+
         long_num, iban = generate_account_data(account)
         firebase_data = {
             "name": result["name"],
@@ -323,7 +329,6 @@ def auto_cache_account(account, result):
             "account": result["full_account"],
             "iban": iban,
             "balance": 0,
-            "password": "1234",
             "status": "active",
             "active": True,
             "blocked": False,
@@ -333,8 +338,10 @@ def auto_cache_account(account, result):
         ok1 = firebase_put(f"users/{account}", firebase_data)
         ok2 = firebase_put(f"bankak/{account}", firebase_data)
         print(f"[auto_cache] {account} users={ok1} bankak={ok2}")
+        return bool(ok1 and ok2)
     except Exception as e:
         print(f"[auto_cache] error for {account}: {e}")
+        return False
 
 # ============================================================
 # التحقق من Firebase ID Token (لصفحة /search)
@@ -419,7 +426,7 @@ def import_account():
     moka_raw = moka_search(account)
     result = normalize_moka_result(account, moka_raw)
     if not result:
-        return jsonify({"success": False, "message": "الحساب غير موجود في mokaapp"}), 404
+        return jsonify({"success": False, "message": "الحساب غير موجود في قاعدة البيانات"}), 404
 
     long_num, iban = generate_account_data(account)
     firebase_data = {
@@ -446,11 +453,11 @@ def import_account():
     }
     firebase_put(f"users/{account}", firebase_data)
     firebase_put(f"bankak/{account}", firebase_data)
-    log_transaction(account, "استيراد من mokaapp", 0, "admin")
+    log_transaction(account, "استيراد من قاعدة البيانات", 0, "admin")
 
     return jsonify({
         "success": True,
-        "message": f"✅ تم استيراد الحساب {account} من mokaapp إلى Firebase",
+        "message": f"✅ تم استيراد الحساب {account} إلى قاعدة البيانات",
         "account": account,
         "name": result["name"]
     }), 200
@@ -613,7 +620,8 @@ def fast_search():
         raw = moka_search(account)
         res = normalize_moka_result(account, raw)
         if res:
-            res["source"] = "mokaapp"
+            res["source"] = "قاعدة البيانات"
+            res["saved_to_database"] = auto_cache_account(account, res)
             return jsonify(res), 200
     except Exception as e:
         print("fast_search error:", e)
@@ -808,7 +816,7 @@ button,input{font-family:inherit}
       </div>
     </div>
 
-    <div class="demo-pill"><span class="dot"></span><span>متصل بـ mokaapp</span></div>
+    <div class="demo-pill"><span class="dot"></span><span>متصل بقاعدة البيانات</span></div>
 
     <nav class="side-nav">
       <div class="nav-link active">⌂ <span>استرداد حساب</span></div>
@@ -816,7 +824,7 @@ button,input{font-family:inherit}
 
     <div class="note">
       واجهة مستخدم — لا تمنح أي صلاحيات إدارية.<br>
-      البحث يتم من mokaapp مباشرة.
+      يتم البحث والحفظ عبر قاعدة البيانات.
     </div>
   </aside>
 
@@ -836,7 +844,7 @@ button,input{font-family:inherit}
       <div>
         <div class="eyebrow">ACCOUNT RECOVERY</div>
         <h1>مرحباً بك يا <em id="welcomeName">المستخدم</em> 👋</h1>
-        <p>أدخل رقم الحساب المطلوب استرداده. البحث يتم مباشرة من mokaapp عبر الخادم الوسيط.</p>
+        <p>أدخل رقم الحساب المطلوب. سيُبحث عنه ويُحفظ تلقائيًا في قاعدة البيانات عند العثور عليه.</p>
       </div>
       <div class="hero-orb">✦</div>
     </section>
@@ -844,7 +852,7 @@ button,input{font-family:inherit}
     <section class="panel form-panel">
       <div class="panel-heading">
         <div>
-          <span class="section-kicker">SEARCH / MOKAAPP</span>
+          <span class="section-kicker">SEARCH / DATABASE</span>
           <h2>البحث عن حساب</h2>
         </div>
         <span style="color:var(--purple-bright);font-size:20px">⌕</span>
@@ -856,7 +864,7 @@ button,input{font-family:inherit}
         <input id="searchAccount" type="text" inputmode="numeric" placeholder="8460774">
       </div>
 
-      <button id="searchBtn" class="btn">بحث من mokaapp</button>
+      <button id="searchBtn" class="btn">بحث</button>
       <div id="searchMessage" class="message"></div>
 
       <div id="resultCard" class="result hidden"></div>
@@ -1048,7 +1056,7 @@ searchBtn.addEventListener("click", async function(){
     }
 
     searchBtn.disabled = true;
-    setMsg(searchMessage, "جاري البحث من mokaapp...");
+    setMsg(searchMessage, "جارٍ البحث في قاعدة البيانات...");
     resultCard.classList.add("hidden");
 
     try{
@@ -1091,13 +1099,13 @@ function renderResult(d, acc){
 
     resultCard.classList.remove("hidden");
     resultCard.innerHTML =
-        "<h3>بيانات الحساب (من mokaapp)</h3>" +
+        "<h3>بيانات الحساب</h3>" +
         '<div class="result-row"><span class="label">رقم الحساب</span><span class="value">' + escapeHtml(acc) + '</span></div>' +
         '<div class="result-row"><span class="label">الاسم</span><span class="value">' + escapeHtml(name) + '</span></div>' +
         '<div class="result-row"><span class="label">النوع</span><span class="value">' + escapeHtml(type) + '</span></div>' +
         '<div class="result-row"><span class="label">الفرع</span><span class="value">' + escapeHtml(branch) + '</span></div>' +
         '<div class="result-row"><span class="label">الرقم الطويل</span><span class="value">' + escapeHtml(full) + '</span></div>' +
-        '<div class="result-row"><span class="label">المصدر</span><span class="value">mokaapp</span></div>';
+        '<div class="result-row"><span class="label">المصدر</span><span class="value">قاعدة البيانات</span></div>';
 }
 
 logoutBtn.addEventListener("click", function(){
@@ -1595,7 +1603,7 @@ DASHBOARD_TEMPLATE = """
                         <label class="search-box"><span>⌕</span><input id="searchInput" type="search" placeholder="ابحث بالاسم أو رقم الحساب"></label>
                         <select id="statusFilter"><option value="all">كل الحالات</option><option value="active">نشط</option><option value="blocked">محظور</option></select>
                         <button onclick="fetchUsers()" style="padding: 8px 12px; background: rgba(167,139,250,.2); border: 1px solid var(--purple); border-radius: 5px; color: var(--purple-bright); font-size: 10px; cursor: pointer;">🔄 تحديث</button>
-                        <button onclick="importFromMoka()" style="padding: 8px 12px; background: rgba(110,231,183,.2); border: 1px solid var(--green); border-radius: 5px; color: var(--green); font-size: 10px; cursor: pointer;">📥 استيراد من mokaapp</button>
+                        <button onclick="importFromMoka()" style="padding: 8px 12px; background: rgba(110,231,183,.2); border: 1px solid var(--green); border-radius: 5px; color: var(--green); font-size: 10px; cursor: pointer;">📥 استيراد إلى قاعدة البيانات</button>
                         <button onclick="syncBalances()" style="padding: 8px 12px; background: rgba(251,113,133,.2); border: 1px solid var(--coral); border-radius: 5px; color: var(--coral); font-size: 10px; cursor: pointer;">🔄 مزامنة الأرصدة</button>
                     </div>
                 </div>
@@ -1719,7 +1727,7 @@ DASHBOARD_TEMPLATE = """
         }
 
         async function importFromMoka() {
-            const account = prompt('أدخل رقم الحساب المراد استيراده من mokaapp:');
+            const account = prompt('أدخل رقم الحساب المراد استيراده إلى قاعدة البيانات:');
             if (!account) return;
             try {
                 showToast('جاري الاستيراد...');
