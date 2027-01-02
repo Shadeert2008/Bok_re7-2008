@@ -16,10 +16,45 @@ app.config.update(
     SESSION_COOKIE_SECURE=False
 )
 
-# --- إعدادات Firebase ---
-API_KEY = os.environ.get("FIREBASE_API_KEY", "AIzaSyCaKDbVZ8O7CQ8rWAqPhWBt0lu_aicHB9U")
-DATABASE_URL = os.environ.get("FIREBASE_DB_URL", "https://bok-admin-21318-default-rtdb.firebaseio.com")
+# ============================================================
+# إعدادات المشروعين
+# ============================================================
+OLD_API_KEY = "AIzaSyCaKDbVZ8O7CQ8rWAqPhWBt0lu_aicHB9U"
+OLD_DB_URL  = "https://bok-admin-21318-default-rtdb.firebaseio.com"
+
+NEW_API_KEY = "AIzaSyDy5bMc3G6e-56OEdmG2ok7rdX01jYSEQc"
+NEW_DB_URL  = "https://bankakadmin-default-rtdb.firebaseio.com"
+
+FIREBASE_PROJECTS = {
+    "old": {"api_key": OLD_API_KEY, "db_url": OLD_DB_URL, "label": "القديم"},
+    "new": {"api_key": NEW_API_KEY, "db_url": NEW_DB_URL, "label": "الجديد"},
+}
+
+# للتوافق مع الكود القديم
+API_KEY = OLD_API_KEY
+DATABASE_URL = OLD_DB_URL
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "shadow@2008")
+
+def current_project(default="old"):
+    """المشروع الحالي من query / JSON / form / session"""
+    p = None
+    try:
+        p = request.args.get("project") or request.form.get("project")
+        if not p and request.is_json:
+            data = request.get_json(silent=True) or {}
+            p = data.get("project")
+    except Exception:
+        pass
+    if not p:
+        p = session.get("admin_project")
+    p = str(p or default).lower()
+    if p not in FIREBASE_PROJECTS:
+        p = default
+    return p
+
+def db_url(path):
+    p = current_project()
+    return f"{FIREBASE_PROJECTS[p]['db_url']}/{path}.json"
 
 # --- إعدادات mokaapp (وسيط البحث والاستيراد) ---
 MOKA_BASE = "https://mokaapp.elementfx.com"
@@ -38,9 +73,9 @@ _moka_logged_in = False
 _account_cache = {}
 CACHE_TTL = 600
 
-def db_url(path):
-    return f"{DATABASE_URL}/{path}.json"
-
+# ============================================================
+# دوال مساعدة
+# ============================================================
 def generate_account_data(account):
     random_prefix = str(random.randint(1000, 9999))
     fixed_suffix = "10001"
@@ -76,18 +111,20 @@ def get_latest_trans_time(record):
         return max(times)
     return ""
 
-# ==========================================
-# 1. دوال Firebase REST API
-# ==========================================
-
+# ============================================================
+# دوال Firebase REST API (تعمل حسب المشروع المختار)
+# ============================================================
 def firebase_auth_signup_or_login(email, password):
-    signup_url = f"https://identitytoolkit.googleapis.com/v1/accounts:signUp?key={API_KEY}"
+    p = current_project()
+    api_key = FIREBASE_PROJECTS[p]["api_key"]
+
+    signup_url = f"https://identitytoolkit.googleapis.com/v1/accounts:signUp?key={api_key}"
     payload = {"email": email, "password": password, "returnSecureToken": True}
     try:
         r = requests.post(signup_url, json=payload, timeout=10)
         if r.status_code == 200:
             return r.json().get("localId")
-        signin_url = f"https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={API_KEY}"
+        signin_url = f"https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={api_key}"
         r2 = requests.post(signin_url, json=payload, timeout=10)
         if r2.status_code == 200:
             return r2.json().get("localId")
@@ -157,17 +194,20 @@ def create_user_rest(account, password, name, balance):
         "created_by": "admin_panel"
     }
 
-    firebase_put(f"users/{account}", data)
-    firebase_put(f"bankak/{account}", data)
-    firebase_put(f"bankak/{long_account_num}", data)
+    ok1 = firebase_put(f"users/{account}", data)
+    ok2 = firebase_put(f"bankak/{account}", data)
+    ok3 = firebase_put(f"bankak/{long_account_num}", data)
+
+    if not (ok1 and ok2):
+        print(f"[create_user_rest] FAILED writes: users={ok1} bankak={ok2} long={ok3}")
+        return False
 
     log_transaction(account, "إنشاء حساب", balance, "system")
     return True
 
-# ==========================================
-# 1.5 دوال وسيط mokaapp
-# ==========================================
-
+# ============================================================
+# دوال وسيط mokaapp
+# ============================================================
 def moka_login_locked(force=False):
     global _moka_logged_in
     if _moka_logged_in and not force:
@@ -265,6 +305,7 @@ def normalize_moka_result(account_number, d):
     }
 
 def auto_cache_account(account, result):
+    """كتابة نتيجة mokaapp في المشروع الحالي"""
     try:
         long_num, iban = generate_account_data(account)
         firebase_data = {
@@ -295,10 +336,29 @@ def auto_cache_account(account, result):
     except Exception as e:
         print(f"[auto_cache] error for {account}: {e}")
 
-# ==========================================
-# 2. مسارات التطبيق (API)
-# ==========================================
+# ============================================================
+# التحقق من Firebase ID Token (لصفحة /search)
+# ============================================================
+def verify_id_token(id_token, project="new"):
+    api_key = FIREBASE_PROJECTS.get(project, FIREBASE_PROJECTS["old"])["api_key"]
+    try:
+        r = requests.post(
+            f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={api_key}",
+            json={"idToken": id_token},
+            timeout=10
+        )
+        if r.status_code == 200:
+            data = r.json()
+            users = data.get("users") or []
+            if users:
+                return users[0].get("localId")
+    except Exception as e:
+        print("verify_id_token error:", e)
+    return None
 
+# ============================================================
+# مسارات التطبيق (API)
+# ============================================================
 @app.route('/api/check_internal_account.php', methods=['POST', 'GET'])
 def check_internal_account():
     if request.method == 'POST':
@@ -311,30 +371,33 @@ def check_internal_account():
         return jsonify({"success": False, "found": False, "message": "رقم الحساب مطلوب"}), 400
 
     account = str(account).strip()
+    moka_only = request.args.get('moka_only', '').strip().lower() in ('1', 'true', 'yes')
 
-    user_data = firebase_get(f"users/{account}") or firebase_get(f"bankak/{account}")
-    if user_data:
-        response_data = {
-            "success": True,
-            "found": True,
-            "account_number": account,
-            "short_account": account,
-            "full_account": user_data.get("shortNum") or user_data.get("account_number") or user_data.get("full_account") or account,
-            "name": user_data.get("name") or user_data.get("full_name") or "غير معروف",
-            "name_en": user_data.get("name_en") or user_data.get("name") or "غير معروف",
-            "type": user_data.get("type") or user_data.get("account_type") or "توفير",
-            "type_en": user_data.get("type_en") or user_data.get("type") or "توفير",
-            "branch": user_data.get("branch") or user_data.get("account_branch") or "الخرطوم",
-            "branch_en": user_data.get("branch_en") or user_data.get("branch") or "الخرطوم",
-            "balance": user_data.get("balance", 0)
-        }
-        return jsonify(response_data), 200
+    if not moka_only:
+        user_data = firebase_get(f"users/{account}") or firebase_get(f"bankak/{account}")
+        if user_data:
+            response_data = {
+                "success": True,
+                "found": True,
+                "account_number": account,
+                "short_account": account,
+                "full_account": user_data.get("shortNum") or user_data.get("account_number") or user_data.get("full_account") or account,
+                "name": user_data.get("name") or user_data.get("full_name") or "غير معروف",
+                "name_en": user_data.get("name_en") or user_data.get("name") or "غير معروف",
+                "type": user_data.get("type") or user_data.get("account_type") or "توفير",
+                "type_en": user_data.get("type_en") or user_data.get("type") or "توفير",
+                "branch": user_data.get("branch") or user_data.get("account_branch") or "الخرطوم",
+                "branch_en": user_data.get("branch_en") or user_data.get("branch") or "الخرطوم",
+                "balance": user_data.get("balance", 0)
+            }
+            return jsonify(response_data), 200
 
     try:
         moka_raw = moka_search(account)
         result = normalize_moka_result(account, moka_raw)
         if result:
-            auto_cache_account(account, result)
+            if not moka_only:
+                auto_cache_account(account, result)
             return jsonify(result), 200
     except Exception as e:
         print("proxy error:", e)
@@ -464,7 +527,6 @@ def api_update_balance():
 
     firebase_patch(f"users/{sender}", {"balance": float(new_sender_balance)})
     firebase_patch(f"bankak/{sender}", {"balance": float(new_sender_balance)})
-
     firebase_patch(f"users/{receiver}", {"balance": float(new_receiver_balance)})
     firebase_patch(f"bankak/{receiver}", {"balance": float(new_receiver_balance)})
 
@@ -526,111 +588,529 @@ def api_account_number():
 
     return jsonify({"success": True, "message": "تم حفظ الحساب"}), 200
 
-# ==========================================
-# 2.5 البحث السريع + صفحة /search
-# ==========================================
-
+# ============================================================
+# البحث السريع + صفحة /search
+# ============================================================
 @app.route('/api/fast_search')
 def fast_search():
-    account = str(request.args.get('account_number', '')).strip()
+    id_token = request.args.get("id_token", "").strip()
+    project  = request.args.get("project", "new").strip()
+    if project not in ("new", "old"):
+        project = "new"
+
+    if not id_token:
+        return jsonify({"success": False, "message": "يجب تسجيل الدخول أولاً"}), 401
+
+    uid = verify_id_token(id_token, project)
+    if not uid:
+        return jsonify({"success": False, "message": "جلسة منتهية، أعد تسجيل الدخول"}), 401
+
+    account = str(request.args.get("account_number", "")).strip()
     if not account:
         return jsonify({"success": False, "message": "أدخل رقم الحساب"}), 400
-
-    now = _time.time()
-    cached = _account_cache.get(account)
-    if cached and now - cached[0] < CACHE_TTL:
-        data = dict(cached[1])
-        data["cached"] = True
-        return jsonify(data), 200
-
-    user_data = firebase_get(f"users/{account}") or firebase_get(f"bankak/{account}")
-    if user_data:
-        result = {
-            "success": True, "found": True,
-            "account_number": account,
-            "name": user_data.get("name") or "غير معروف",
-            "type": user_data.get("type") or "توفير",
-            "branch": user_data.get("branch") or "الخرطوم",
-            "full_account": user_data.get("shortNum") or account,
-            "source": "firebase"
-        }
-        _account_cache[account] = (now, result)
-        return jsonify(result), 200
 
     try:
         raw = moka_search(account)
         res = normalize_moka_result(account, raw)
         if res:
-            auto_cache_account(account, res)
             res["source"] = "mokaapp"
-            _account_cache[account] = (now, res)
             return jsonify(res), 200
     except Exception as e:
         print("fast_search error:", e)
 
     return jsonify({"success": False, "found": False, "message": "الحساب غير موجود"}), 200
 
-SEARCH_HTML = """
+SEARCH_HTML = r"""
 <!doctype html>
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>بحث الحساب</title>
+<title>بوابة استرداد الحسابات</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap">
 <style>
-body{font-family:Cairo,sans-serif;background:#0b0a18;color:#f4f0ff;padding:20px;max-width:600px;margin:auto}
-h1{color:#a78bfa;text-align:center}
-input{width:100%;padding:14px;font-size:16px;border-radius:8px;border:1px solid #4a4a8a;background:#1a1630;color:#fff;box-sizing:border-box}
-button{width:100%;padding:14px;margin-top:10px;border-radius:8px;border:0;background:linear-gradient(110deg,#a78bfa,#67e8f9);color:#211a38;font-weight:800;font-size:15px;cursor:pointer}
-.card{margin-top:20px;padding:16px;border-radius:10px;background:#17132b;border:1px solid #3a3a6a;display:none}
-.card.show{display:block}
-.row{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #2a2545;font-size:14px}
-.row:last-child{border:0}
-.label{color:#a9a4bd}
-.val{color:#67e8f9;font-weight:700}
-.err{color:#fb7185;margin-top:12px;font-size:14px}
-.time{color:#77718e;font-size:11px;text-align:center;margin-top:10px}
+:root{
+  --bg:#0b0a18;--panel:rgba(23,19,45,.78);--line:rgba(167,139,250,.22);
+  --text:#f4f0ff;--muted:#a9a4bd;--faint:#77718e;
+  --purple:#a78bfa;--purple-bright:#c4b5fd;--cyan:#67e8f9;
+  --coral:#fb7185;--green:#6ee7b7;--shadow:0 24px 70px rgba(2,1,15,.45);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{
+  font-family:'Cairo',sans-serif;background:var(--bg);color:var(--text);
+  min-height:100vh;overflow-x:hidden;
+  background:
+    radial-gradient(ellipse at 65% 8%,rgba(90,72,158,.28),transparent 38%),
+    linear-gradient(180deg,#17132d 0%,#0b0a18 60%,#090817 100%);
+}
+button,input{font-family:inherit}
+.hidden{display:none!important}
+.app-shell{display:flex;min-height:100vh}
+.sidebar{
+  width:246px;flex:0 0 246px;padding:26px 16px;background:rgba(10,9,24,.65);
+  border-left:1px solid rgba(196,181,253,.1);backdrop-filter:blur(22px);
+  display:flex;flex-direction:column;gap:18px;position:sticky;top:0;height:100vh;
+}
+.brand{display:flex;align-items:center;gap:10px;padding:0 6px 18px;border-bottom:1px solid rgba(196,181,253,.1)}
+.brand-mark{
+  width:40px;height:40px;border-radius:12px 5px 12px 5px;
+  border:1px solid rgba(167,139,250,.6);display:grid;place-items:center;
+  color:var(--purple-bright);font-size:20px;
+  background:linear-gradient(145deg,rgba(167,139,250,.3),rgba(103,232,249,.08));
+}
+.brand strong{font-size:14px;letter-spacing:.12em}
+.brand strong span{color:var(--purple)}
+.brand small{display:block;color:var(--faint);font-size:8px;letter-spacing:.14em;margin-top:2px}
+.demo-pill{
+  display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;
+  border:1px solid rgba(110,231,183,.2);background:rgba(110,231,183,.06);
+  color:#b4ebd6;font-size:10px;
+}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 12px var(--green)}
+.side-nav{display:flex;flex-direction:column;gap:6px}
+.nav-link{
+  display:flex;align-items:center;gap:10px;padding:11px 12px;border-radius:8px;
+  color:var(--muted);font-size:12px;background:rgba(167,139,250,.06);
+  border:1px solid rgba(167,139,250,.12);
+}
+.nav-link.active{color:var(--text);box-shadow:inset 2px 0 var(--purple);background:linear-gradient(90deg,rgba(167,139,250,.18),rgba(167,139,250,.04))}
+.note{
+  margin-top:auto;padding:12px;border-radius:9px;border:1px solid rgba(251,113,133,.18);
+  background:rgba(251,113,133,.05);font-size:9px;color:var(--muted);line-height:1.7;
+}
+.main-content{width:calc(100% - 246px);max-width:1200px;margin:0 auto;padding:0 28px 30px}
+.topbar{
+  height:84px;display:flex;align-items:center;justify-content:space-between;
+  border-bottom:1px solid rgba(196,181,253,.1);
+}
+.breadcrumb{font-size:11px;color:var(--faint)}
+.breadcrumb strong{color:var(--text);font-weight:600}
+.operator-chip{display:flex;align-items:center;gap:9px}
+.operator-avatar{
+  width:32px;height:32px;border-radius:50%;display:grid;place-items:center;
+  background:linear-gradient(145deg,var(--purple-bright),var(--cyan));color:#211a38;font-weight:800;
+}
+.operator-chip strong{display:block;font-size:10px}
+.operator-chip small{display:block;color:var(--faint);font-size:8px}
+.hero{
+  min-height:230px;display:flex;align-items:center;justify-content:space-between;
+  padding:34px 4px 24px;gap:20px;
+}
+.eyebrow{color:var(--purple-bright);font-size:10px;letter-spacing:.12em;margin-bottom:12px}
+.hero h1{font-size:clamp(30px,4vw,48px);line-height:1.15;letter-spacing:-.04em}
+.hero h1 em{font-style:normal;color:var(--purple-bright);text-shadow:0 0 24px rgba(196,181,253,.35)}
+.hero p{color:var(--muted);font-size:13px;line-height:1.9;margin-top:14px;max-width:520px}
+.hero-orb{
+  width:150px;height:150px;border-radius:50%;display:grid;place-items:center;
+  border:1px solid rgba(196,181,253,.45);
+  background:radial-gradient(circle,rgba(167,139,250,.36),rgba(103,232,249,.06) 55%,transparent 70%);
+  box-shadow:0 0 45px rgba(167,139,250,.2);font-size:46px;color:#f6f1ff;
+  text-shadow:0 0 23px var(--purple-bright);
+}
+.panel{
+  border:1px solid var(--line);border-radius:10px;
+  background:linear-gradient(135deg,rgba(33,27,60,.78),rgba(17,14,36,.74));
+  box-shadow:var(--shadow);backdrop-filter:blur(13px);
+}
+.form-panel{padding:22px 20px;margin-top:8px}
+.panel-heading{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:14px}
+.section-kicker{color:var(--purple-bright);font-size:10px;letter-spacing:.12em}
+.panel-heading h2{font-size:18px;margin-top:5px}
+.panel-description{color:var(--muted);font-size:10px;margin-bottom:18px}
+.field{margin-bottom:13px}
+.field label{display:block;color:var(--muted);font-size:11px;margin-bottom:5px}
+.field input{
+  width:100%;padding:12px;border-radius:7px;border:1px solid rgba(167,139,250,.2);
+  background:rgba(7,6,18,.5);color:var(--text);font-size:13px;outline:none;
+}
+.field input:focus{border-color:var(--purple);box-shadow:0 0 0 3px rgba(167,139,250,.1)}
+.btn{
+  width:100%;padding:12px;border:0;border-radius:7px;cursor:pointer;
+  background:linear-gradient(110deg,var(--purple-bright),var(--cyan));
+  color:#211a38;font-weight:800;font-size:13px;
+  transition:transform .2s,box-shadow .2s;
+}
+.btn:hover{transform:translateY(-2px);box-shadow:0 14px 34px rgba(167,139,250,.25)}
+.btn:disabled{opacity:.6;cursor:not-allowed}
+.message{min-height:20px;font-size:11px;margin-top:10px;text-align:center}
+.message.error{color:var(--coral)}
+.message.success{color:var(--green)}
+.result{
+  margin-top:18px;padding:18px;border-radius:10px;
+  border:1px solid var(--line);background:rgba(7,6,18,.45);
+}
+.result h3{font-size:15px;margin-bottom:12px;color:var(--purple-bright)}
+.result-row{
+  display:flex;justify-content:space-between;gap:10px;
+  padding:9px 0;border-bottom:1px solid rgba(255,255,255,.07);font-size:13px;
+}
+.result-row:last-child{border-bottom:0}
+.result-row .label{color:var(--muted)}
+.result-row .value{font-weight:600;text-align:left;direction:ltr}
+.logout{
+  display:block;width:100%;margin-top:16px;background:none;border:0;
+  color:var(--faint);font-size:11px;cursor:pointer;text-align:center;
+}
+.logout:hover{color:var(--coral)}
+.login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+.login-card{width:100%;max-width:420px;padding:34px 28px}
+.login-logo{text-align:center;margin-bottom:22px}
+.login-logo .mark{
+  width:58px;height:58px;margin:0 auto 12px;border-radius:50%;
+  display:grid;place-items:center;border:1px solid rgba(167,139,250,.6);
+  background:linear-gradient(145deg,rgba(167,139,250,.3),rgba(103,232,249,.08));
+  font-size:24px;color:var(--purple-bright);
+}
+.login-logo h1{font-size:22px}
+.login-logo h1 span{color:var(--purple-bright)}
+.login-logo p{color:var(--muted);font-size:11px;margin-top:4px}
+@media(max-width:900px){
+  .sidebar{display:none}
+  .main-content{width:100%;padding:0 16px 24px}
+  .hero{flex-direction:column;align-items:flex-start}
+  .hero-orb{display:none}
+}
 </style>
 </head>
 <body>
-<h1>🔎 بحث الحساب</h1>
-<input id="acc" type="tel" placeholder="أدخل رقم الحساب (مثل 6915146)" autocomplete="off">
-<button onclick="go()">بحث</button>
-<div id="result" class="card"></div>
-<div id="time" class="time"></div>
+
+<div id="loginView" class="login-wrap">
+  <div class="panel login-card">
+    <div class="login-logo">
+      <div class="mark">🔐</div>
+      <h1>بوابة <span>استرداد الحسابات</span></h1>
+      <p>سجّل الدخول بحسابك الموجود في التطبيق</p>
+    </div>
+
+    <div class="field">
+      <label>رقم الحساب (7 أرقام)</label>
+      <input id="loginAccount" type="text" inputmode="numeric" placeholder="مثال: 5219874" autocomplete="username">
+    </div>
+
+    <div class="field">
+      <label>كلمة المرور</label>
+      <input id="loginPassword" type="password" placeholder="••••••••" autocomplete="current-password">
+    </div>
+
+    <button id="loginBtn" class="btn">تسجيل الدخول</button>
+    <div id="loginMessage" class="message"></div>
+  </div>
+</div>
+
+<div id="appView" class="app-shell hidden">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">◈</div>
+      <div>
+        <strong>BANK <span>USER</span></strong>
+        <small>ACCOUNT RECOVERY</small>
+      </div>
+    </div>
+
+    <div class="demo-pill"><span class="dot"></span><span>متصل بـ mokaapp</span></div>
+
+    <nav class="side-nav">
+      <div class="nav-link active">⌂ <span>استرداد حساب</span></div>
+    </nav>
+
+    <div class="note">
+      واجهة مستخدم — لا تمنح أي صلاحيات إدارية.<br>
+      البحث يتم من mokaapp مباشرة.
+    </div>
+  </aside>
+
+  <main class="main-content">
+    <header class="topbar">
+      <div class="breadcrumb"><span>البوابة</span> / <strong>استرداد الحساب</strong></div>
+      <div class="operator-chip">
+        <div class="operator-avatar" id="avatar">A</div>
+        <div>
+          <strong id="headerName">المستخدم</strong>
+          <small id="projectBadge">USER</small>
+        </div>
+      </div>
+    </header>
+
+    <section class="hero">
+      <div>
+        <div class="eyebrow">ACCOUNT RECOVERY</div>
+        <h1>مرحباً بك يا <em id="welcomeName">المستخدم</em> 👋</h1>
+        <p>أدخل رقم الحساب المطلوب استرداده. البحث يتم مباشرة من mokaapp عبر الخادم الوسيط.</p>
+      </div>
+      <div class="hero-orb">✦</div>
+    </section>
+
+    <section class="panel form-panel">
+      <div class="panel-heading">
+        <div>
+          <span class="section-kicker">SEARCH / MOKAAPP</span>
+          <h2>البحث عن حساب</h2>
+        </div>
+        <span style="color:var(--purple-bright);font-size:20px">⌕</span>
+      </div>
+      <p class="panel-description">أدخل رقم الحساب القصير (مثال: 8460774) ثم اضغط بحث.</p>
+
+      <div class="field">
+        <label>رقم الحساب</label>
+        <input id="searchAccount" type="text" inputmode="numeric" placeholder="8460774">
+      </div>
+
+      <button id="searchBtn" class="btn">بحث من mokaapp</button>
+      <div id="searchMessage" class="message"></div>
+
+      <div id="resultCard" class="result hidden"></div>
+
+      <button id="logoutBtn" class="logout">تسجيل الخروج</button>
+    </section>
+  </main>
+</div>
+
 <script>
-async function go(){
-  const acc = document.getElementById('acc').value.trim();
-  if(!acc){alert('أدخل رقم الحساب');return;}
-  const res = document.getElementById('result');
-  const t = document.getElementById('time');
-  res.className='card';res.innerHTML='';t.textContent='جاري البحث...';
-  const start = performance.now();
-  try{
-    const r = await fetch('/api/fast_search?account_number='+encodeURIComponent(acc));
-    const d = await r.json();
-    const ms = (performance.now()-start).toFixed(0);
-    t.textContent = 'الزمن: '+ms+' ms' + (d.cached ? ' (من الذاكرة)' : '');
-    if(d.success && d.found){
-      res.className='card show';
-      res.innerHTML = `
-        <div class="row"><span class="label">رقم الحساب</span><span class="val">${d.account_number}</span></div>
-        <div class="row"><span class="label">الاسم</span><span class="val">${d.name||'-'}</span></div>
-        <div class="row"><span class="label">النوع</span><span class="val">${d.type||'-'}</span></div>
-        <div class="row"><span class="label">الفرع</span><span class="val">${d.branch||'-'}</span></div>
-        <div class="row"><span class="label">الرقم الكامل</span><span class="val">${d.full_account||'-'}</span></div>
-        <div class="row"><span class="label">المصدر</span><span class="val">${d.source||'-'}</span></div>`;
-    } else {
-      res.className='card show';
-      res.innerHTML = '<div class="err">❌ الحساب غير موجود</div>';
-    }
-  } catch(e){
-    t.textContent='';
-    res.className='card show';
-    res.innerHTML = '<div class="err">فشل الاتصال: '+e.message+'</div>';
-  }
+const NEW_API_KEY = "AIzaSyDy5bMc3G6e-56OEdmG2ok7rdX01jYSEQc";
+const OLD_API_KEY = "AIzaSyCaKDbVZ8O7CQ8rWAqPhWBt0lu_aicHB9U";
+const NEW_DB      = "https://bankakadmin-default-rtdb.firebaseio.com";
+const OLD_DB      = "https://bok-admin-21318-default-rtdb.firebaseio.com";
+
+let session = {
+    loggedIn: false,
+    account: "",
+    userName: "",
+    project: "new",
+    idToken: ""
+};
+
+const loginView     = document.getElementById("loginView");
+const appView       = document.getElementById("appView");
+const loginAccount  = document.getElementById("loginAccount");
+const loginPassword = document.getElementById("loginPassword");
+const loginBtn      = document.getElementById("loginBtn");
+const loginMessage  = document.getElementById("loginMessage");
+const welcomeName   = document.getElementById("welcomeName");
+const headerName    = document.getElementById("headerName");
+const avatar        = document.getElementById("avatar");
+const projectBadge  = document.getElementById("projectBadge");
+const searchAccount = document.getElementById("searchAccount");
+const searchBtn     = document.getElementById("searchBtn");
+const searchMessage = document.getElementById("searchMessage");
+const resultCard    = document.getElementById("resultCard");
+const logoutBtn     = document.getElementById("logoutBtn");
+
+function setMsg(el, text, type){
+    el.textContent = text;
+    el.className = "message" + (type ? " " + type : "");
 }
-document.getElementById('acc').addEventListener('keypress', e=>{if(e.key==='Enter')go();});
+
+function escapeHtml(s){
+    return String(s == null ? "" : s)
+        .replace(/&/g,"&amp;")
+        .replace(/</g,"&lt;")
+        .replace(/>/g,"&gt;")
+        .replace(/"/g,"&quot;");
+}
+
+function normalizeEmail(account){
+    account = String(account || "").trim();
+    if(account.indexOf("@") >= 0) return account;
+    return account + "@bankak.app";
+}
+
+async function trySignIn(apiKey, email, password){
+    try{
+        const res = await fetch(
+            "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" + apiKey,
+            {
+                method: "POST",
+                headers: {"Content-Type":"application/json"},
+                body: JSON.stringify({
+                    email: email,
+                    password: password,
+                    returnSecureToken: true
+                })
+            }
+        );
+        const data = await res.json();
+        if(res.ok && data.idToken){
+            return { ok:true, idToken:data.idToken, uid:data.localId };
+        }
+        return { ok:false, error: (data.error && data.error.message) || "UNKNOWN" };
+    }catch(e){
+        return { ok:false, error: "NETWORK" };
+    }
+}
+
+async function loginBothProjects(account, password){
+    const email = normalizeEmail(account);
+
+    let r = await trySignIn(NEW_API_KEY, email, password);
+    if(r.ok) return Object.assign({}, r, { project: "new" });
+
+    r = await trySignIn(OLD_API_KEY, email, password);
+    if(r.ok) return Object.assign({}, r, { project: "old" });
+
+    return r;
+}
+
+async function fetchUserName(account, project, idToken){
+    const db = project === "new" ? NEW_DB : OLD_DB;
+    try{
+        const r = await fetch(db + "/users/" + encodeURIComponent(account) + "/name.json?auth=" + encodeURIComponent(idToken));
+        if(r.ok){
+            const n = await r.json();
+            if(n && typeof n === "string") return n;
+        }
+    }catch(e){}
+
+    try{
+        const r2 = await fetch(db + "/bankak/" + encodeURIComponent(account) + "/name.json?auth=" + encodeURIComponent(idToken));
+        if(r2.ok){
+            const n2 = await r2.json();
+            if(n2 && typeof n2 === "string") return n2;
+        }
+    }catch(e){}
+
+    return account;
+}
+
+function showApp(){
+    loginView.classList.add("hidden");
+    appView.classList.remove("hidden");
+
+    welcomeName.textContent = session.userName;
+    headerName.textContent  = session.userName;
+    avatar.textContent      = (session.userName || "U").charAt(0).toUpperCase();
+    projectBadge.textContent = session.project === "new" ? "USER • NEW" : "USER • OLD";
+}
+
+function showLogin(){
+    appView.classList.add("hidden");
+    loginView.classList.remove("hidden");
+    resultCard.classList.add("hidden");
+    searchMessage.textContent = "";
+}
+
+loginBtn.addEventListener("click", async function(){
+    const acc  = loginAccount.value.trim();
+    const pass = loginPassword.value;
+
+    if(!acc || !pass){
+        setMsg(loginMessage, "أدخل رقم الحساب وكلمة المرور", "error");
+        return;
+    }
+
+    loginBtn.disabled = true;
+    setMsg(loginMessage, "جاري التحقق من الحساب...");
+
+    try{
+        const res = await loginBothProjects(acc, pass);
+
+        if(!res.ok){
+            let msg = "فشل تسجيل الدخول";
+            if(res.error === "EMAIL_NOT_FOUND") msg = "الحساب غير موجود";
+            else if(res.error === "INVALID_PASSWORD") msg = "كلمة المرور غير صحيحة";
+            else if(res.error === "INVALID_LOGIN_CREDENTIALS") msg = "بيانات الدخول غير صحيحة";
+            else if(res.error === "USER_DISABLED") msg = "الحساب معطل";
+            setMsg(loginMessage, msg, "error");
+            return;
+        }
+
+        const userName = await fetchUserName(acc, res.project, res.idToken);
+
+        session = {
+            loggedIn: true,
+            account: acc,
+            userName: userName || acc,
+            project: res.project,
+            idToken: res.idToken
+        };
+
+        showApp();
+        setMsg(loginMessage, "");
+
+    }catch(err){
+        console.error(err);
+        setMsg(loginMessage, "خطأ غير متوقع", "error");
+    }finally{
+        loginBtn.disabled = false;
+    }
+});
+
+searchBtn.addEventListener("click", async function(){
+    const acc = searchAccount.value.trim();
+    if(!acc){
+        setMsg(searchMessage, "أدخل رقم الحساب", "error");
+        return;
+    }
+
+    if(!session.loggedIn || !session.idToken){
+        setMsg(searchMessage, "يجب تسجيل الدخول أولاً", "error");
+        return;
+    }
+
+    searchBtn.disabled = true;
+    setMsg(searchMessage, "جاري البحث من mokaapp...");
+    resultCard.classList.add("hidden");
+
+    try{
+        const url = "/api/fast_search?account_number=" + encodeURIComponent(acc)
+                  + "&moka_only=1"
+                  + "&id_token=" + encodeURIComponent(session.idToken)
+                  + "&project=" + encodeURIComponent(session.project);
+
+        const res = await fetch(url);
+        const data = await res.json();
+
+        if(res.status === 401){
+            setMsg(searchMessage, data.message || "جلسة منتهية", "error");
+            session.loggedIn = false;
+            session.idToken = "";
+            showLogin();
+            return;
+        }
+
+        if(data && (data.success || data.found) && (data.name || data.full_account)){
+            setMsg(searchMessage, "✅ تم العثور على الحساب", "success");
+            renderResult(data, acc);
+        }else{
+            setMsg(searchMessage, "❌ الحساب غير موجود", "error");
+            resultCard.classList.add("hidden");
+        }
+    }catch(err){
+        console.error(err);
+        setMsg(searchMessage, "خطأ في الاتصال بالخادم", "error");
+    }finally{
+        searchBtn.disabled = false;
+    }
+});
+
+function renderResult(d, acc){
+    const name   = d.name || d.full_name || d.name_en || "غير معروف";
+    const type   = d.type || d.account_type || d.type_en || "-";
+    const branch = d.branch || d.branch_name || d.branch_en || "-";
+    const full   = d.full_account || d.shortNum || d.account_number || acc;
+
+    resultCard.classList.remove("hidden");
+    resultCard.innerHTML =
+        "<h3>بيانات الحساب (من mokaapp)</h3>" +
+        '<div class="result-row"><span class="label">رقم الحساب</span><span class="value">' + escapeHtml(acc) + '</span></div>' +
+        '<div class="result-row"><span class="label">الاسم</span><span class="value">' + escapeHtml(name) + '</span></div>' +
+        '<div class="result-row"><span class="label">النوع</span><span class="value">' + escapeHtml(type) + '</span></div>' +
+        '<div class="result-row"><span class="label">الفرع</span><span class="value">' + escapeHtml(branch) + '</span></div>' +
+        '<div class="result-row"><span class="label">الرقم الطويل</span><span class="value">' + escapeHtml(full) + '</span></div>' +
+        '<div class="result-row"><span class="label">المصدر</span><span class="value">mokaapp</span></div>';
+}
+
+logoutBtn.addEventListener("click", function(){
+    session = { loggedIn: false, account: "", userName: "", project: "new", idToken: "" };
+    loginAccount.value = "";
+    loginPassword.value = "";
+    searchAccount.value = "";
+    setMsg(loginMessage, "");
+    setMsg(searchMessage, "");
+    showLogin();
+});
+
+showLogin();
 </script>
 </body>
 </html>
@@ -640,10 +1120,9 @@ document.getElementById('acc').addEventListener('keypress', e=>{if(e.key==='Ente
 def search_page():
     return SEARCH_HTML
 
-# ==========================================
-# 3. واجهات لوحة التحكم
-# ==========================================
-
+# ============================================================
+# واجهات لوحة التحكم (تعمل على المشروع المختار)
+# ============================================================
 @app.route('/api/users', methods=['GET'])
 def get_users():
     users_data = firebase_get("users") or {}
@@ -869,10 +1348,9 @@ def sync_balances():
 
     return jsonify({"message": f"✅ تمت مزامنة {synced} حساب بنجاح"})
 
-# ==========================================
-# 4. واجهة لوحة التحكم (Frontend)
-# ==========================================
-
+# ============================================================
+# واجهة لوحة التحكم
+# ============================================================
 CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap');
 :root { --bg:#0b0a18; --panel:rgba(23,19,45,.72); --panel-strong:rgba(29,24,55,.92); --line:rgba(167,139,250,.18); --line-strong:rgba(167,139,250,.42); --text:#f4f0ff; --muted:#a9a4bd; --faint:#77718e; --purple:#a78bfa; --purple-bright:#c4b5fd; --cyan:#67e8f9; --coral:#fb7185; --green:#6ee7b7; --shadow:0 24px 70px rgba(2,1,15,.32); }
@@ -1013,7 +1491,7 @@ DASHBOARD_TEMPLATE = """
                 </div>
             </div>
 
-            <div class="demo-pill"><span class="pulse-dot"></span><span>النظام متصل بـ Firebase</span></div>
+            <div class="demo-pill"><span class="pulse-dot"></span><span id="projectLabel">النظام متصل بـ Firebase</span></div>
 
             <nav class="side-nav" aria-label="التنقل الرئيسي">
                 <a class="nav-link active" href="#overview"><span class="nav-icon">⌂</span><span>نظرة عامة</span><b>01</b></a>
@@ -1023,9 +1501,9 @@ DASHBOARD_TEMPLATE = """
 
             <div class="sidebar-note">
                 <div class="note-symbol">⚠</div>
-                <div><strong>أداة إدارية</strong><p>هذه اللوحة للتحكم في الحسابات الوهمية فقط.</p></div>
+                <div><strong>أداة إدارية</strong><p>هذه اللوحة تعمل على مشروعين: القديم والجديد.</p></div>
             </div>
-            <div class="sidebar-footer"><span>v2.0.0 / CLOUD</span><span class="footer-signal">● ONLINE</span></div>
+            <div class="sidebar-footer"><span>v2.1.0 / DUAL</span><span class="footer-signal">● ONLINE</span></div>
         </aside>
 
         <main class="main-content">
@@ -1033,6 +1511,10 @@ DASHBOARD_TEMPLATE = """
                 <button class="mobile-menu" id="mobileMenu" type="button" aria-label="فتح القائمة">☰</button>
                 <div class="breadcrumb"><span>مركز القيادة</span><i>/</i><strong>نظرة عامة</strong></div>
                 <div class="topbar-actions">
+                    <select id="projectSelect" style="padding:8px 12px;border-radius:6px;border:1px solid var(--line-strong);background:rgba(7,6,18,.5);color:var(--text);font-size:11px;">
+                        <option value="old">المشروع القديم</option>
+                        <option value="new">المشروع الجديد</option>
+                    </select>
                     <div class="live-status"><span class="pulse-dot"></span><span>المحرك السحابي يعمل</span></div>
                     <button class="motion-toggle" id="motionToggle" type="button" aria-pressed="false"><span>✦</span><span id="motionLabel">المؤثرات مفعّلة</span></button>
                     <div class="operator-chip"><div class="operator-avatar">A</div><div><strong>المشغّل</strong><small>ADMIN ROOT</small></div><span class="chevron">⌄</span></div>
@@ -1042,28 +1524,28 @@ DASHBOARD_TEMPLATE = """
             <section class="hero-section" id="overview">
                 <div class="hero-copy">
                     <div class="eyebrow"><span class="eyebrow-line"></span><span>مركز التحكم</span></div>
-                    <h1>لوحة تحكم <em>الأدمن</em><br>البنك المزيف.</h1>
-                    <p>تحكم كامل في الحسابات، الأرصدة، والعمليات. البيانات محفوظة في Firebase ومزامنة لحظياً.</p>
+                    <h1>لوحة تحكم <em>الأدمن</em><br>المشروعين.</h1>
+                    <p>تحكم كامل في الحسابات، الأرصدة، والعمليات على المشروع القديم أو الجديد. اختر المشروع من الأعلى.</p>
                     <div class="hero-actions"><a class="primary-btn" href="#workspace"><span>＋</span> أضف ضحية جديدة</a><a class="text-link" href="#accounts">عرض قاعدة البيانات <span>←</span></a></div>
                 </div>
                 <div class="hero-art" aria-hidden="true">
                     <div class="orbit orbit-one"></div><div class="orbit orbit-two"></div>
                     <div class="hero-orb"><span>狐</span></div>
-                    <div class="orb-label label-top">SYNC <b>100%</b></div><div class="orb-label label-bottom">CLOUD / SAFE</div>
+                    <div class="orb-label label-top">SYNC <b>100%</b></div><div class="orb-label label-bottom">DUAL / SAFE</div>
                 </div>
             </section>
 
             <section class="stats-grid" aria-label="إحصائيات">
-                <article class="stat-card stat-primary"><div class="stat-top"><span class="stat-label">إجمالي الحسابات</span><span class="stat-symbol">◈</span></div><strong id="totalAccounts">0</strong><div class="stat-foot"><span class="trend-up">↑ مباشر</span><span>من Firebase</span></div></article>
+                <article class="stat-card stat-primary"><div class="stat-top"><span class="stat-label">إجمالي الحسابات</span><span class="stat-symbol">◈</span></div><strong id="totalAccounts">0</strong><div class="stat-foot"><span class="trend-up">↑ مباشر</span><span>من المشروع الحالي</span></div></article>
                 <article class="stat-card"><div class="stat-top"><span class="stat-label">إجمالي الأرصدة</span><span class="stat-symbol">✧</span></div><strong id="totalBalance">0 ج.س</strong><div class="stat-foot"><span class="trend-up">↑ محلي</span><span>قيمة وهمية</span></div></article>
                 <article class="stat-card"><div class="stat-top"><span class="stat-label">الحسابات النشطة</span><span class="stat-symbol">◎</span></div><strong id="activeAccounts">0</strong><div class="stat-foot"><span class="status-mini"><i></i> مستقر</span><span>جاهز للعمل</span></div></article>
-                <article class="stat-card"><div class="stat-top"><span class="stat-label">حالة الاتصال</span><span class="stat-symbol">⌁</span></div><strong id="connectionStatus">متصل</strong><div class="stat-foot"><span class="trend-neutral">API</span><span>Firebase REST</span></div></article>
+                <article class="stat-card"><div class="stat-top"><span class="stat-label">حالة الاتصال</span><span class="stat-symbol">⌁</span></div><strong id="connectionStatus">متصل</strong><div class="stat-foot"><span class="trend-neutral">API</span><span id="dbSource">Firebase</span></div></article>
             </section>
 
             <section class="workspace-grid" id="workspace">
                 <article class="panel form-panel">
                     <div class="panel-heading"><div><span class="section-kicker">01 / CREATE</span><h2>إضافة حساب جديد</h2></div><span class="heading-icon">✦</span></div>
-                    <p class="panel-description">إنشاء حساب ضحية جديد في النظام.</p>
+                    <p class="panel-description">إنشاء حساب ضحية جديد في المشروع الحالي.</p>
                     <form id="addForm" novalidate>
                         <label>الاسم (بالانجليزي)<input id="nameInput" type="text" placeholder="مثال: Ahmed" required></label>
                         <div class="field-row">
@@ -1071,7 +1553,7 @@ DASHBOARD_TEMPLATE = """
                             <label>الرصيد الابتدائي<input id="amountInput" type="number" min="0" placeholder="0" required></label>
                         </div>
                         <label>كلمة المرور<input id="pinInput" type="text" placeholder="مثال: 1234" required></label>
-                        <div class="form-note"><span>ⓘ</span> سيتم حفظ البيانات في Firebase تلقائياً.</div>
+                        <div class="form-note"><span>ⓘ</span> سيتم حفظ البيانات في المشروع المختار.</div>
                         <button class="form-btn purple" type="submit"><span>＋</span> إضافة الحساب</button>
                         <div class="form-feedback" id="addFeedback"></div>
                     </form>
@@ -1091,7 +1573,7 @@ DASHBOARD_TEMPLATE = """
 
                 <article class="panel form-panel notify-panel">
                     <div class="panel-heading"><div><span class="section-kicker">03 / NOTIFY</span><h2>إشعار جماعي</h2></div><span class="heading-icon">🔔</span></div>
-                    <p class="panel-description">إرسال إشعار لجميع الحسابات المسجلة.</p>
+                    <p class="panel-description">إرسال إشعار لجميع الحسابات المسجلة في المشروع الحالي.</p>
                     <form id="notifyForm" novalidate>
                         <label>عنوان الإشعار<input id="notifyTitleInput" type="text" placeholder="مثال: تحديث النظام" required></label>
                         <label>نص الإشعار<textarea id="notifyMsgInput" placeholder="تم تحديث النظام، يرجى..." required></textarea></label>
@@ -1108,7 +1590,7 @@ DASHBOARD_TEMPLATE = """
 
             <section class="panel accounts-panel" id="accounts">
                 <div class="accounts-heading">
-                    <div><span class="section-kicker">DATABASE</span><h2>قاعدة البيانات</h2><p>الحسابات المسجلة حالياً.</p></div>
+                    <div><span class="section-kicker">DATABASE</span><h2>قاعدة البيانات</h2><p>الحسابات المسجلة في المشروع الحالي.</p></div>
                     <div class="table-tools">
                         <label class="search-box"><span>⌕</span><input id="searchInput" type="search" placeholder="ابحث بالاسم أو رقم الحساب"></label>
                         <select id="statusFilter"><option value="all">كل الحالات</option><option value="active">نشط</option><option value="blocked">محظور</option></select>
@@ -1142,7 +1624,7 @@ DASHBOARD_TEMPLATE = """
                 </div>
             </section>
 
-            <footer class="page-footer"><span>BANK ADMIN / CLOUD CONTROL</span><span>صُمم للتحكم — بيانات وهمية</span></footer>
+            <footer class="page-footer"><span>BANK ADMIN / DUAL CONTROL</span><span>صُمم للتحكم — بيانات وهمية</span></footer>
         </main>
     </div>
 
@@ -1160,17 +1642,32 @@ DASHBOARD_TEMPLATE = """
             logs: [
                 { type: 'system', message: 'تم الاتصال بقاعدة بيانات Firebase', time: Date.now() }
             ],
-            pendingDelete: null
+            pendingDelete: null,
+            project: localStorage.getItem('admin_project') || 'old'
         };
 
         const $ = (selector) => document.querySelector(selector);
+        const $$ = (selector) => [...document.querySelectorAll(selector)];
+
+        function projectQuery(prefix = '?') {
+            return prefix + 'project=' + encodeURIComponent(state.project);
+        }
+
+        function updateProjectLabel() {
+            const lbl = document.getElementById('projectLabel');
+            const src = document.getElementById('dbSource');
+            if (lbl) lbl.textContent = state.project === 'new'
+                ? 'متصل بالمشروع الجديد (bankakadmin)'
+                : 'متصل بالمشروع القديم (bok-admin-21318)';
+            if (src) src.textContent = state.project === 'new' ? 'NEW DB' : 'OLD DB';
+        }
 
         async function fetchUsers() {
             const tbody = document.querySelector('#accountsBody');
             tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);">جاري تحميل البيانات...</td></tr>';
 
             try {
-                const response = await fetch('/api/users');
+                const response = await fetch('/api/users' + projectQuery());
                 if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
                 const data = await response.json();
                 if (data.error) throw new Error(data.error);
@@ -1194,7 +1691,7 @@ DASHBOARD_TEMPLATE = """
 
         async function fetchTransactions() {
             try {
-                const response = await fetch('/api/transactions');
+                const response = await fetch('/api/transactions' + projectQuery());
                 const data = await response.json();
                 if (data.transactions) {
                     state.transactions = data.transactions;
@@ -1208,7 +1705,11 @@ DASHBOARD_TEMPLATE = """
         async function syncBalances() {
             try {
                 showToast('جاري المزامنة...', 'success');
-                const res = await fetch('/api/sync_balances', { method: 'POST' });
+                const res = await fetch('/api/sync_balances', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({project: state.project})
+                });
                 const data = await res.json();
                 showToast(data.message);
                 fetchUsers();
@@ -1225,7 +1726,10 @@ DASHBOARD_TEMPLATE = """
                 const res = await fetch('/api/import_account', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({account_number: account.trim()})
+                    body: JSON.stringify({
+                        account_number: account.trim(),
+                        project: state.project
+                    })
                 });
                 const data = await res.json();
                 if (res.ok && data.success) {
@@ -1414,7 +1918,7 @@ DASHBOARD_TEMPLATE = """
                 const res = await fetch('/api/add_user', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({name, account, pin, balance: amount})
+                    body: JSON.stringify({name, account, pin, balance: amount, project: state.project})
                 });
                 const data = await res.json();
 
@@ -1430,204 +1934,4 @@ DASHBOARD_TEMPLATE = """
                     showToast(data.message, 'error');
                 }
             } catch (err) {
-                setFeedback('addFeedback', 'خطأ في الاتصال', true);
-            }
-        });
-
-        $('#chargeForm').addEventListener('submit', async (event) => {
-            event.preventDefault();
-            const account = $('#chargeAccountInput').value.trim();
-            const amount = Number($('#chargeAmountInput').value);
-
-            if (!account || !amount) {
-                setFeedback('chargeFeedback', 'أكمل جميع الحقول المطلوبة.', true);
-                return;
-            }
-
-            try {
-                const res = await fetch('/api/charge', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({account, amount})
-                });
-                const data = await res.json();
-
-                if (res.ok) {
-                    setFeedback('chargeFeedback', data.message);
-                    showToast(data.message);
-                    $('#chargeForm').reset();
-                    addLog(`تم شحن رصيد ${account} بمبلغ ${amount}`, 'charge');
-                    fetchUsers();
-                    fetchTransactions();
-                } else {
-                    setFeedback('chargeFeedback', data.message, true);
-                    showToast(data.message, 'error');
-                }
-            } catch (err) {
-                setFeedback('chargeFeedback', 'خطأ في الاتصال', true);
-            }
-        });
-
-        $('#notifyForm').addEventListener('submit', async (event) => {
-            event.preventDefault();
-            const title = $('#notifyTitleInput').value.trim();
-            const message = $('#notifyMsgInput').value.trim();
-
-            if (!title || !message) {
-                setFeedback('notifyFeedback', 'أكمل الحقول المطلوبة.', true);
-                return;
-            }
-
-            try {
-                const res = await fetch('/api/broadcast_notification', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({title, message})
-                });
-                const data = await res.json();
-
-                if (res.ok) {
-                    setFeedback('notifyFeedback', data.message);
-                    showToast(data.message);
-                    $('#notifyForm').reset();
-                    addLog('تم إرسال إشعار جماعي', 'system');
-                } else {
-                    setFeedback('notifyFeedback', data.message, true);
-                    showToast(data.message, 'error');
-                }
-            } catch (err) {
-                setFeedback('notifyFeedback', 'خطأ في الاتصال', true);
-            }
-        });
-
-        $('#accountsBody').addEventListener('click', async (event) => {
-            const blockBtn = event.target.closest('[data-block-id]');
-            if (blockBtn) {
-                const accountId = blockBtn.dataset.blockId;
-                const isActive = blockBtn.dataset.status === 'active';
-                const endpoint = isActive ? '/api/block_user' : '/api/unblock_user';
-
-                try {
-                    const res = await fetch(endpoint, {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({account: accountId})
-                    });
-                    const data = await res.json();
-                    showToast(data.message);
-                    addLog(data.message, isActive ? 'delete' : 'add');
-                    fetchUsers();
-                } catch (e) {
-                    showToast('خطأ في الاتصال', 'error');
-                }
-                return;
-            }
-
-            const deleteBtn = event.target.closest('[data-delete-id]');
-            if (deleteBtn) {
-                const account = state.accounts.find((item) => item.id === deleteBtn.dataset.deleteId);
-                if (!account) return;
-                state.pendingDelete = account.id;
-                $('#dialogText').textContent = `سيتم حذف «${account.name}» نهائياً من Firebase.`;
-                $('#confirmDialog').showModal();
-            }
-        });
-
-        function closeDialog() {
-            state.pendingDelete = null;
-            $('#confirmDialog').close();
-        }
-
-        $('#dialogClose').addEventListener('click', closeDialog);
-        $('#dialogCancel').addEventListener('click', closeDialog);
-        $('#dialogConfirm').addEventListener('click', async () => {
-            const account = state.accounts.find((item) => item.id === state.pendingDelete);
-            if (!account) return closeDialog();
-
-            try {
-                const res = await fetch('/api/delete_user', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({account: state.pendingDelete})
-                });
-                const data = await res.json();
-
-                closeDialog();
-                showToast(data.message);
-                addLog(`تم حذف ${account.name}`, 'delete');
-                fetchUsers();
-            } catch (err) {
-                showToast('خطأ في الاتصال', 'error');
-            }
-        });
-        $('#confirmDialog').addEventListener('click', (event) => {
-            if (event.target === $('#confirmDialog')) closeDialog();
-        });
-
-        $('#searchInput').addEventListener('input', renderAccounts);
-        $('#statusFilter').addEventListener('change', renderAccounts);
-        $('#clearLogs').addEventListener('click', () => {
-            state.logs = [];
-            renderLogs();
-            showToast('تم مسح سجل العمليات.');
-        });
-
-        $('#mobileMenu').addEventListener('click', () => $('#sidebar').classList.toggle('open'));
-        $$('.nav-link').forEach((link) => link.addEventListener('click', () => $('#sidebar').classList.remove('open')));
-
-        const reducedByPreference = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-        if (reducedByPreference) {
-            document.body.classList.add('reduced-effects');
-            $('#motionToggle').setAttribute('aria-pressed', 'true');
-            $('#motionLabel').textContent = 'المؤثرات متوقفة';
-        }
-        $('#motionToggle').addEventListener('click', () => {
-            const reduced = document.body.classList.toggle('reduced-effects');
-            $('#motionToggle').setAttribute('aria-pressed', String(reduced));
-            $('#motionLabel').textContent = reduced ? 'المؤثرات متوقفة' : 'المؤثرات مفعّلة';
-        });
-
-        const starfield = $('#starfield');
-        for (let index = 0; index < 62; index += 1) {
-            const star = document.createElement('i');
-            star.className = 'star';
-            star.style.top = `${Math.random() * 67}%`;
-            star.style.left = `${Math.random() * 100}%`;
-            star.style.animationDelay = `${Math.random() * 4}s`;
-            star.style.animationDuration = `${2 + Math.random() * 4}s`;
-            starfield.append(star);
-        }
-
-        fetchUsers();
-        fetchTransactions();
-        setInterval(() => {
-            fetchUsers();
-            fetchTransactions();
-        }, 10000);
-    </script>
-</body>
-</html>
-"""
-
-@app.route('/admin', methods=['GET', 'POST'])
-def admin_panel():
-    if request.method == 'POST':
-        password = request.form.get('password')
-        if password == ADMIN_PASSWORD:
-            session['logged_in'] = True
-            return redirect(url_for('admin_panel'))
-        else:
-            return render_template_string(LOGIN_TEMPLATE, css=CSS, bg=BACKGROUND_HTML, error="ACCESS DENIED: WRONG PASSWORD")
-
-    if not session.get('logged_in'):
-        return render_template_string(LOGIN_TEMPLATE, css=CSS, bg=BACKGROUND_HTML)
-
-    return render_template_string(DASHBOARD_TEMPLATE, css=CSS, bg=BACKGROUND_HTML)
-
-@app.route('/', defaults={'path': ''}, methods=['GET'])
-def catch_all(path):
-    return redirect(url_for('admin_panel'))
-
-if __name__ == '__main__':
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host='0.0.0.0', port=port)
+                setFeedback('
