@@ -1934,4 +1934,218 @@ DASHBOARD_TEMPLATE = """
                     showToast(data.message, 'error');
                 }
             } catch (err) {
-                setFeedback('
+                setFeedback('addFeedback', 'خطأ في الاتصال', true);
+            }
+        });
+
+        $('#chargeForm').addEventListener('submit', async (event) => {
+            event.preventDefault();
+            const account = $('#chargeAccountInput').value.trim();
+            const amount = Number($('#chargeAmountInput').value);
+
+            if (!account || !amount) {
+                setFeedback('chargeFeedback', 'أكمل جميع الحقول المطلوبة.', true);
+                return;
+            }
+
+            try {
+                const res = await fetch('/api/charge', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({account, amount, project: state.project})
+                });
+                const data = await res.json();
+
+                if (res.ok) {
+                    setFeedback('chargeFeedback', data.message);
+                    showToast(data.message);
+                    $('#chargeForm').reset();
+                    addLog(`تم شحن رصيد ${account} بمبلغ ${amount}`, 'charge');
+                    fetchUsers();
+                    fetchTransactions();
+                } else {
+                    setFeedback('chargeFeedback', data.message, true);
+                    showToast(data.message, 'error');
+                }
+            } catch (err) {
+                setFeedback('chargeFeedback', 'خطأ في الاتصال', true);
+            }
+        });
+
+        $('#notifyForm').addEventListener('submit', async (event) => {
+            event.preventDefault();
+            const title = $('#notifyTitleInput').value.trim();
+            const message = $('#notifyMsgInput').value.trim();
+
+            if (!title || !message) {
+                setFeedback('notifyFeedback', 'أكمل الحقول المطلوبة.', true);
+                return;
+            }
+
+            try {
+                const res = await fetch('/api/broadcast_notification', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({title, message, project: state.project})
+                });
+                const data = await res.json();
+
+                if (res.ok) {
+                    setFeedback('notifyFeedback', data.message);
+                    showToast(data.message);
+                    $('#notifyForm').reset();
+                    addLog('تم إرسال إشعار جماعي', 'system');
+                } else {
+                    setFeedback('notifyFeedback', data.message, true);
+                    showToast(data.message, 'error');
+                }
+            } catch (err) {
+                setFeedback('notifyFeedback', 'خطأ في الاتصال', true);
+            }
+        });
+
+        $('#accountsBody').addEventListener('click', async (event) => {
+            const blockBtn = event.target.closest('[data-block-id]');
+            if (blockBtn) {
+                const accountId = blockBtn.dataset.blockId;
+                const isActive = blockBtn.dataset.status === 'active';
+                const endpoint = isActive ? '/api/block_user' : '/api/unblock_user';
+
+                try {
+                    const res = await fetch(endpoint, {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({account: accountId, project: state.project})
+                    });
+                    const data = await res.json();
+                    showToast(data.message);
+                    addLog(data.message, isActive ? 'delete' : 'add');
+                    fetchUsers();
+                } catch (e) {
+                    showToast('خطأ في الاتصال', 'error');
+                }
+                return;
+            }
+
+            const deleteBtn = event.target.closest('[data-delete-id]');
+            if (deleteBtn) {
+                const account = state.accounts.find((item) => item.id === deleteBtn.dataset.deleteId);
+                if (!account) return;
+                state.pendingDelete = account.id;
+                $('#dialogText').textContent = `سيتم حذف «${account.name}» نهائياً من Firebase.`;
+                $('#confirmDialog').showModal();
+            }
+        });
+
+        function closeDialog() {
+            state.pendingDelete = null;
+            $('#confirmDialog').close();
+        }
+
+        $('#dialogClose').addEventListener('click', closeDialog);
+        $('#dialogCancel').addEventListener('click', closeDialog);
+        $('#dialogConfirm').addEventListener('click', async () => {
+            const account = state.accounts.find((item) => item.id === state.pendingDelete);
+            if (!account) return closeDialog();
+
+            try {
+                const res = await fetch('/api/delete_user', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({account: state.pendingDelete, project: state.project})
+                });
+                const data = await res.json();
+
+                closeDialog();
+                showToast(data.message);
+                addLog(`تم حذف ${account.name}`, 'delete');
+                fetchUsers();
+            } catch (err) {
+                showToast('خطأ في الاتصال', 'error');
+            }
+        });
+        $('#confirmDialog').addEventListener('click', (event) => {
+            if (event.target === $('#confirmDialog')) closeDialog();
+        });
+
+        $('#searchInput').addEventListener('input', renderAccounts);
+        $('#statusFilter').addEventListener('change', renderAccounts);
+        $('#clearLogs').addEventListener('click', () => {
+            state.logs = [];
+            renderLogs();
+            showToast('تم مسح سجل العمليات.');
+        });
+
+        $('#mobileMenu').addEventListener('click', () => $('#sidebar').classList.toggle('open'));
+        $$('.nav-link').forEach((link) => link.addEventListener('click', () => $('#sidebar').classList.remove('open')));
+
+        const reducedByPreference = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (reducedByPreference) {
+            document.body.classList.add('reduced-effects');
+            $('#motionToggle').setAttribute('aria-pressed', 'true');
+            $('#motionLabel').textContent = 'المؤثرات متوقفة';
+        }
+        $('#motionToggle').addEventListener('click', () => {
+            const reduced = document.body.classList.toggle('reduced-effects');
+            $('#motionToggle').setAttribute('aria-pressed', String(reduced));
+            $('#motionLabel').textContent = reduced ? 'المؤثرات متوقفة' : 'المؤثرات مفعّلة';
+        });
+
+        const projectSelect = document.getElementById('projectSelect');
+        if (projectSelect) {
+            projectSelect.value = state.project;
+            projectSelect.addEventListener('change', () => {
+                state.project = projectSelect.value;
+                localStorage.setItem('admin_project', state.project);
+                updateProjectLabel();
+                fetchUsers();
+                fetchTransactions();
+                showToast('تم التحويل إلى ' + (state.project === 'new' ? 'المشروع الجديد' : 'المشروع القديم'));
+            });
+        }
+        updateProjectLabel();
+
+        const starfield = $('#starfield');
+        for (let index = 0; index < 62; index += 1) {
+            const star = document.createElement('i');
+            star.className = 'star';
+            star.style.top = `${Math.random() * 67}%`;
+            star.style.left = `${Math.random() * 100}%`;
+            star.style.animationDelay = `${Math.random() * 4}s`;
+            star.style.animationDuration = `${2 + Math.random() * 4}s`;
+            starfield.append(star);
+        }
+
+        fetchUsers();
+        fetchTransactions();
+        setInterval(() => {
+            fetchUsers();
+            fetchTransactions();
+        }, 10000);
+    </script>
+</body>
+</html>
+"""
+
+@app.route('/admin', methods=['GET', 'POST'])
+def admin_panel():
+    if request.method == 'POST':
+        password = request.form.get('password')
+        if password == ADMIN_PASSWORD:
+            session['logged_in'] = True
+            return redirect(url_for('admin_panel'))
+        else:
+            return render_template_string(LOGIN_TEMPLATE, css=CSS, bg=BACKGROUND_HTML, error="ACCESS DENIED: WRONG PASSWORD")
+
+    if not session.get('logged_in'):
+        return render_template_string(LOGIN_TEMPLATE, css=CSS, bg=BACKGROUND_HTML)
+
+    return render_template_string(DASHBOARD_TEMPLATE, css=CSS, bg=BACKGROUND_HTML)
+
+@app.route('/', defaults={'path': ''}, methods=['GET'])
+def catch_all(path):
+    return redirect(url_for('admin_panel'))
+
+if __name__ == '__main__':
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host='0.0.0.0', port=port) 
